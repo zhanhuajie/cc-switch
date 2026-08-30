@@ -23,7 +23,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Codex plugin-private fields removed recursively at any nesting depth.
 const RECURSIVE_UNSUPPORTED_FIELDS: &[&str] = &["external_web_access"];
@@ -97,6 +97,10 @@ pub(crate) fn sanitize_xai_responses_request(body: &mut Value) -> bool {
 
     // 6. Whitelist the tool types and clean a now-dangling `tool_choice`.
     changed |= filter_unsupported_tools(body);
+
+    // 7. Collapse `anyOf`/`oneOf` unions sitting at a tool parameter root: xAI
+    //    requires every tool parameter root to be a plain object.
+    changed |= normalize_union_parameter_roots(body);
 
     changed
 }
@@ -344,6 +348,222 @@ fn should_drop_tool_choice(body: &Value, tools: &[Value]) -> bool {
     false
 }
 
+/// Maximum `$ref`/union nesting followed while hunting for object branches.
+/// Codex's `automation_update` nests one level (`oneOf` → `$ref` → `oneOf`);
+/// the cap only exists so a malformed cyclic schema cannot spin forever.
+const MAX_UNION_DEPTH: usize = 8;
+
+/// Collapse `anyOf`/`oneOf` unions sitting at the *root* of a tool's parameter
+/// schema. xAI requires every tool parameter root to be a plain object; Codex
+/// Desktop's `mcp__codex_app__automation_update` puts a discriminated union
+/// there (`mode` = view/create/update/delete), which the strict parser rejects
+/// with `invalid_client_tool_schema: tool parameter root must be an object
+/// type`. Unions nested inside a *property* are legal and are left alone.
+///
+/// Every object branch is merged into one object rather than picking a single
+/// branch, so the model keeps access to all variants. Properties that disagree
+/// between branches (the `mode` discriminator, typically) become a
+/// property-level `anyOf`; `required` narrows to the intersection so no
+/// variant's mandatory field is forced onto the others. Fail-open: a union with
+/// no object branch is left exactly as-is for the upstream to judge.
+fn normalize_union_parameter_roots(body: &mut Value) -> bool {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for tool in tools.iter_mut() {
+        for key in ["parameters", "input_schema"] {
+            if let Some(schema) = tool.get_mut(key) {
+                changed |= collapse_union_root(schema);
+            }
+        }
+    }
+    changed
+}
+
+/// Collapse one schema's root union in place. Returns whether it changed.
+fn collapse_union_root(schema: &mut Value) -> bool {
+    if !schema.is_object() {
+        return false;
+    }
+    if schema.get("oneOf").is_none() && schema.get("anyOf").is_none() {
+        return false;
+    }
+
+    // Keep an immutable copy around: branches `$ref` back into the root `$defs`.
+    let root = schema.clone();
+    let mut branches = Vec::new();
+    for key in ["oneOf", "anyOf"] {
+        if let Some(list) = root.get(key).and_then(Value::as_array) {
+            for branch in list {
+                collect_object_branches(&root, branch, 0, &mut branches);
+            }
+        }
+    }
+    if branches.is_empty() {
+        return false;
+    }
+
+    let mut properties = Map::new();
+    let mut required: Option<Vec<String>> = None;
+    let mut every_branch_closed = true;
+
+    for branch in &branches {
+        if let Some(branch_props) = branch.get("properties").and_then(Value::as_object) {
+            for (name, value) in branch_props {
+                match properties.get(name) {
+                    None => {
+                        properties.insert(name.clone(), value.clone());
+                    }
+                    Some(existing) if existing == value => {}
+                    Some(existing) => {
+                        let merged = merge_alternatives(existing, value);
+                        properties.insert(name.clone(), merged);
+                    }
+                }
+            }
+        }
+
+        let branch_required: Vec<String> = branch
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        required = Some(match required {
+            None => branch_required,
+            Some(shared) => shared
+                .into_iter()
+                .filter(|name| branch_required.contains(name))
+                .collect(),
+        });
+
+        if branch.get("additionalProperties") != Some(&Value::Bool(false)) {
+            every_branch_closed = false;
+        }
+    }
+
+    // Anything already declared at the root was valid there, so it wins over a
+    // branch of the same name.
+    if let Some(root_props) = root.get("properties").and_then(Value::as_object) {
+        for (name, value) in root_props {
+            properties.insert(name.clone(), value.clone());
+        }
+    }
+
+    let Some(obj) = schema.as_object_mut() else {
+        return false;
+    };
+    obj.remove("oneOf");
+    obj.remove("anyOf");
+    obj.insert("type".to_string(), Value::String("object".to_string()));
+    obj.insert("properties".to_string(), Value::Object(properties));
+    match required {
+        Some(list) if !list.is_empty() => {
+            obj.insert(
+                "required".to_string(),
+                Value::Array(list.into_iter().map(Value::String).collect()),
+            );
+        }
+        _ => {
+            obj.remove("required");
+        }
+    }
+    // A single branch is lifted verbatim, so its closedness still holds. Once
+    // several branches are merged it cannot: an unresolvable `$ref` branch is
+    // skipped silently, and a closed root would then reject that variant's
+    // fields outright.
+    if every_branch_closed && branches.len() == 1 {
+        obj.insert("additionalProperties".to_string(), Value::Bool(false));
+    } else {
+        obj.remove("additionalProperties");
+    }
+
+    true
+}
+
+/// Walk a union branch, following local `$ref`s and nested unions, collecting
+/// every object-shaped schema it can reach.
+fn collect_object_branches(root: &Value, node: &Value, depth: usize, out: &mut Vec<Value>) {
+    if depth > MAX_UNION_DEPTH || !node.is_object() {
+        return;
+    }
+
+    if let Some(reference) = node.get("$ref").and_then(Value::as_str) {
+        if let Some(target) = resolve_local_ref(root, reference) {
+            collect_object_branches(root, target, depth + 1, out);
+        }
+        return;
+    }
+
+    let mut nested_union = false;
+    for key in ["oneOf", "anyOf"] {
+        if let Some(list) = node.get(key).and_then(Value::as_array) {
+            nested_union = true;
+            for branch in list {
+                collect_object_branches(root, branch, depth + 1, out);
+            }
+        }
+    }
+    if nested_union {
+        return;
+    }
+
+    let is_object = node.get("type").and_then(Value::as_str) == Some("object")
+        || node.get("properties").is_some();
+    if is_object && !out.contains(node) {
+        out.push(node.clone());
+    }
+}
+
+/// Resolve a local `#/...` JSON pointer against the schema root. Remote refs
+/// are not resolvable here and yield `None`, which makes the caller fail open.
+fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    root.pointer(pointer)
+}
+
+/// Combine two conflicting property schemas into a property-level `anyOf`,
+/// flattening an existing wrapper so repeated merges stay flat.
+fn merge_alternatives(existing: &Value, incoming: &Value) -> Value {
+    let existing_obj = existing.as_object();
+    let is_bare_wrapper = existing_obj
+        .map(|obj| obj.contains_key("anyOf") && !obj.contains_key("type"))
+        .unwrap_or(false);
+
+    let mut alternatives: Vec<Value> = if is_bare_wrapper {
+        existing
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        vec![existing.clone()]
+    };
+    if !alternatives.contains(incoming) {
+        alternatives.push(incoming.clone());
+    }
+
+    let mut merged = Map::new();
+    // Keep the first description we saw so the model still gets the hint.
+    let description = existing
+        .get("description")
+        .or_else(|| incoming.get("description"))
+        .cloned();
+    if let Some(description) = description {
+        merged.insert("description".to_string(), description);
+    }
+    merged.insert("anyOf".to_string(), Value::Array(alternatives));
+    Value::Object(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +755,182 @@ mod tests {
         assert!(sanitize_xai_responses_request(&mut body));
         // second pass finds nothing left to change
         assert!(!sanitize_xai_responses_request(&mut body));
+    }
+
+    /// The shape Codex Desktop actually ships for `automation_update`: a root
+    /// that claims `type: object` but carries a `oneOf` of `$ref`s, one of
+    /// which is itself a bare `oneOf`. This is what xAI 400s on.
+    fn automation_update_parameters() -> Value {
+        json!({
+            "type": "object",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "oneOf": [
+                {"$ref": "#/$defs/__schema0"},
+                {"$ref": "#/$defs/__schema3"}
+            ],
+            "$defs": {
+                "__schema0": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "const": "view"},
+                        "id": {"$ref": "#/$defs/__schema2"}
+                    },
+                    "required": ["mode", "id"],
+                    "additionalProperties": false
+                },
+                "__schema2": {"type": "string", "minLength": 1},
+                "__schema3": {
+                    "oneOf": [{"$ref": "#/$defs/__schema4"}]
+                },
+                "__schema4": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "const": "create"},
+                        "name": {"type": "string"}
+                    },
+                    "required": ["mode", "name"],
+                    "additionalProperties": false
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn collapses_automation_update_union_root() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "mcp__codex_app__automation_update",
+                "parameters": automation_update_parameters()
+            }]
+        });
+        assert!(sanitize_xai_responses_request(&mut body));
+
+        let params = &body["tools"][0]["parameters"];
+        assert_eq!(params["type"], "object");
+        assert!(params.get("oneOf").is_none(), "root union survived: {params}");
+        assert!(params.get("anyOf").is_none());
+
+        // Both variants' properties survive, reachable through the nested union.
+        let props = params["properties"].as_object().expect("properties");
+        assert!(props.contains_key("id"), "lost view-branch field: {params}");
+        assert!(props.contains_key("name"), "lost create-branch field: {params}");
+
+        // The discriminator disagrees between branches, so it becomes an anyOf.
+        let mode = &props["mode"];
+        let alternatives = mode["anyOf"].as_array().expect("mode anyOf");
+        assert_eq!(alternatives.len(), 2, "mode not merged: {mode}");
+
+        // `mode` is required by every branch; `id`/`name` only by one each.
+        let required: Vec<&str> = params["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, vec!["mode"]);
+
+        // Two branches were merged, so the root must not stay closed.
+        assert!(params.get("additionalProperties").is_none());
+
+        // `$defs` stays: the lifted properties still `$ref` into it.
+        assert!(params.get("$defs").is_some());
+    }
+
+    #[test]
+    fn union_root_collapse_is_idempotent() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "mcp__codex_app__automation_update",
+                "parameters": automation_update_parameters()
+            }]
+        });
+        assert!(sanitize_xai_responses_request(&mut body));
+        let first = body.clone();
+        assert!(!sanitize_xai_responses_request(&mut body));
+        assert_eq!(first, body);
+    }
+
+    #[test]
+    fn single_branch_lift_keeps_closed_root() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "f",
+                "parameters": {
+                    "oneOf": [{
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }]
+                }
+            }]
+        });
+        assert!(sanitize_xai_responses_request(&mut body));
+        let params = &body["tools"][0]["parameters"];
+        assert_eq!(params["type"], "object");
+        assert_eq!(params["additionalProperties"], false);
+        assert_eq!(params["required"][0], "q");
+    }
+
+    #[test]
+    fn leaves_union_without_object_branch_untouched() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "f",
+                "parameters": {"oneOf": [{"type": "string"}, {"type": "number"}]}
+            }]
+        });
+        let before = body.clone();
+        assert!(!sanitize_xai_responses_request(&mut body));
+        assert_eq!(before, body, "fail-open expected");
+    }
+
+    #[test]
+    fn leaves_property_level_unions_untouched() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                    "required": ["q"]
+                }
+            }]
+        });
+        let before = body.clone();
+        assert!(!sanitize_xai_responses_request(&mut body));
+        assert_eq!(before, body);
+    }
+
+    #[test]
+    fn root_properties_win_over_branch_properties() {
+        let mut body = json!({
+            "model": "grok-4.6",
+            "tools": [{
+                "type": "function",
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"shared": {"type": "string", "description": "root"}},
+                    "anyOf": [
+                        {"type": "object", "properties": {"shared": {"type": "number"}}}
+                    ]
+                }
+            }]
+        });
+        assert!(sanitize_xai_responses_request(&mut body));
+        let shared = &body["tools"][0]["parameters"]["properties"]["shared"];
+        assert_eq!(shared["type"], "string");
+        assert_eq!(shared["description"], "root");
     }
 }
